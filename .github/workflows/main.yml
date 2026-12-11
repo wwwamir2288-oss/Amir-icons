@@ -1,0 +1,104 @@
+name: Build AMIR APK Studio
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: amir-apk-studio-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate project (any ZIP in root, or project files directly)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for z in ./*.zip; do
+            echo "Extracting $z"
+            mkdir -p extracted_source
+            unzip -q -o "$z" -d extracted_source
+          done
+          PUBSPEC="$(find . -type f -name pubspec.yaml -not -path '*/.pub-cache/*' -not -path '*/build/*' -print -quit)"
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::pubspec.yaml not found. Upload the project ZIP (or the project files) to the repository root."
+            echo "Repository contents:"; ls -la
+            exit 1
+          fi
+          PROJECT_DIR="$(cd "$(dirname "$PUBSPEC")" && pwd)"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project directory: $PROJECT_DIR"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android platform files (keeps our Manifest, Kotlin and styles)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          flutter create --platforms=android --org com.amir --project-name amir_apk_studio .
+          # make sure our own sources are the ones used
+          mkdir -p android/app/src/main/kotlin/com/amir/apkstudio
+          cat > android/app/src/main/kotlin/com/amir/apkstudio/MainActivity.kt <<'EOF'
+          package com.amir.apkstudio
+
+          import io.flutter.embedding.android.FlutterActivity
+
+          class MainActivity : FlutterActivity()
+          EOF
+          # flutter create may have generated MainActivity under another package; remove duplicates
+          find android/app/src/main/kotlin -name MainActivity.kt -not -path '*/com/amir/apkstudio/*' -delete || true
+          # applicationId / namespace must match our package
+          sed -i 's/namespace = ".*"/namespace = "com.amir.apkstudio"/; s/applicationId = ".*"/applicationId = "com.amir.apkstudio"/' android/app/build.gradle* || true
+          sed -i 's/namespace ".*"/namespace "com.amir.apkstudio"/; s/applicationId ".*"/applicationId "com.amir.apkstudio"/' android/app/build.gradle* || true
+
+      - name: Force compileSdk 36 for all plugins
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: python3 tool/patch_compile_sdk.py
+
+      - name: Get dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          flutter --version
+          flutter pub get
+
+      - name: Analyze (does not fail the build)
+        working-directory: ${{ env.PROJECT_DIR }}
+        continue-on-error: true
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Test (does not fail the build)
+        working-directory: ${{ env.PROJECT_DIR }}
+        continue-on-error: true
+        run: flutter test
+
+      - name: Build release APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter build apk --release
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AMIR-APK-Studio-Android
+          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14

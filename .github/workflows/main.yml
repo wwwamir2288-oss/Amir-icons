@@ -73,7 +73,89 @@ jobs:
 
       - name: Force compileSdk 36 for all plugins
         working-directory: ${{ env.PROJECT_DIR }}
-        run: python3 tool/patch_compile_sdk.py
+        run: |
+          python3 - <<'PYEOF'
+          #!/usr/bin/env python3
+          """Force compileSdk 36 on every Android plugin module (not the app itself).
+
+          Run from the Flutter project root, AFTER `flutter create` has generated android/.
+          Fixes: "Dependency ':flutter_plugin_android_lifecycle' requires ... compile against version 36".
+          """
+          import os, sys
+
+          MARK = "// AMIR_COMPILE_SDK_PATCH"
+
+          KTS = MARK + '''
+          subprojects {
+              val amirPatchSdk: (Project) -> Unit = { p ->
+                  val ext = p.extensions.findByName("android")
+                  if (ext != null && p.name != "app") {
+                      try {
+                          val m = ext.javaClass.getMethod("setCompileSdk", Int::class.javaObjectType)
+                          m.isAccessible = true
+                          m.invoke(ext, 36)
+                      } catch (e: Exception) {
+                          try {
+                              val m2 = ext.javaClass.getMethod("compileSdkVersion", Int::class.javaPrimitiveType)
+                              m2.isAccessible = true
+                              m2.invoke(ext, 36)
+                          } catch (e2: Exception) {
+                              println("compileSdk patch skipped for ${p.name}: ${e2.message}")
+                          }
+                      }
+                  }
+              }
+              if (state.executed) amirPatchSdk(this) else afterEvaluate { amirPatchSdk(this) }
+          }
+
+          '''
+
+          GROOVY = MARK + '''
+          subprojects {
+              def amirPatchSdk = { p ->
+                  def ext = p.extensions.findByName('android')
+                  if (ext != null && p.name != 'app') {
+                      try {
+                          ext.compileSdkVersion(36)
+                      } catch (Throwable t) {
+                          println "compileSdk patch skipped for ${p.name}: ${t.message}"
+                      }
+                  }
+              }
+              if (project.state.executed) { amirPatchSdk(project) } else { afterEvaluate { amirPatchSdk(it) } }
+          }
+
+          '''
+
+          def patch(path, snippet):
+              src = open(path, encoding='utf-8').read()
+              if MARK in src:
+                  print(f"{path}: already patched")
+                  return
+              # Insert before the first top-level `subprojects` block so it is registered
+              # BEFORE `evaluationDependsOn(":app")` forces early evaluation.
+              idx = src.find("\nsubprojects")
+              if idx == -1:
+                  src = src + "\n" + snippet
+              else:
+                  src = src[:idx + 1] + snippet + src[idx + 1:]
+              open(path, 'w', encoding='utf-8').write(src)
+              print(f"{path}: patched")
+
+          def main():
+              kts = os.path.join('android', 'build.gradle.kts')
+              groovy = os.path.join('android', 'build.gradle')
+              if os.path.exists(kts):
+                  patch(kts, KTS)
+              elif os.path.exists(groovy):
+                  patch(groovy, GROOVY)
+              else:
+                  print("ERROR: android/build.gradle(.kts) not found", file=sys.stderr)
+                  sys.exit(1)
+
+          if __name__ == '__main__':
+              main()
+          PYEOF
 
       - name: Get dependencies
         working-directory: ${{ env.PROJECT_DIR }}
